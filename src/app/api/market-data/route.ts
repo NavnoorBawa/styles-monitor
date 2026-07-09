@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import YahooFinance from 'yahoo-finance2';
-const yahooFinance = new YahooFinance();
+const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey', 'ripHistorical'] });
 import { TICKER_MAP } from '@/data/tickers';
 import { COMPANIES, Market } from '@/data/companies';
 
 // ── In-memory cache ──────────────────────────────────────────────────────────
 interface CacheEntry {
-  data: ReturnType<typeof buildCompany>[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  data: any[];
   timestamp: number;
 }
 const cache: Partial<Record<Market, CacheEntry>> = {};
@@ -20,38 +21,87 @@ function safeNum(val: number | null | undefined): number | null {
 
 // ── Parkinson Estimator ───────────────────────────────────────────────────────
 // Uses the 52-week High/Low range to estimate annualized price volatility.
-// Formula: σ = ln(H/L) / (2 * sqrt(ln(4) * T))  where T = 1 trading year.
-// This is a statistically-grounded, range-based volatility measure — far more
-// accurate than the beta × 20 proxy which confounds systematic and total risk.
 // Reference: Parkinson (1980), "The Extreme Value Method for Estimating the
 //            Variance of the Rate of Return", Journal of Business.
 function parkinsonVol(high52: number | null, low52: number | null): number | null {
   if (high52 === null || low52 === null || low52 <= 0 || high52 <= low52) return null;
-  // Parkinson constant: 1 / (4 * ln(2)) ≈ 0.3607
   const parkinsonConst = 1 / (4 * Math.log(2));
   const lnRatio = Math.log(high52 / low52);
   const varianceEstimate = parkinsonConst * lnRatio * lnRatio;
-  // Annualized: sqrt(variance) gives annualized vol (already in annual units
-  // since H/L spans ~252 trading days). Multiply by 100 for percentage.
   return Math.sqrt(varianceEstimate) * 100;
 }
 
-// ── Asset Growth Rate ─────────────────────────────────────────────────────────
-// Computes year-over-year total asset growth from the balance sheet history.
-// This is the standard "Investment" factor used in Fama-French 5-factor models.
-// (current year total assets − prior year total assets) / prior year total assets
+// ── Asset Growth Rate from fundamentalsTimeSeries ─────────────────────────────
+// Computes year-over-year total asset growth from Yahoo Finance's
+// fundamentalsTimeSeries endpoint (module: 'all').
+// The old balanceSheetHistory module has been broken since Nov 2024.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function assetGrowthRate(balanceSheet: Record<string, any> | null): number | null {
-  if (!balanceSheet) return null;
-  // Yahoo Finance returns statements newest-first
-  const statements = balanceSheet?.balanceSheetStatements;
-  if (!Array.isArray(statements) || statements.length < 2) return null;
+function assetGrowthFromTimeSeries(entries: any[]): number | null {
+  if (!Array.isArray(entries) || entries.length < 2) return null;
 
-  const current = safeNum(statements[0]?.totalAssets);
-  const prior   = safeNum(statements[1]?.totalAssets);
+  // Entries come sorted oldest → newest. We want the two most recent.
+  // Filter to entries that actually have totalAssets
+  const withAssets = entries
+    .filter((e) => safeNum(e?.totalAssets) !== null)
+    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+  if (withAssets.length < 2) return null;
+
+  const prior   = safeNum(withAssets[withAssets.length - 2]?.totalAssets);
+  const current = safeNum(withAssets[withAssets.length - 1]?.totalAssets);
 
   if (current === null || prior === null || prior === 0) return null;
   return ((current - prior) / Math.abs(prior)) * 100;
+}
+
+// ── Momentum from chart() API ─────────────────────────────────────────────────
+// Computes 12-month price return from Yahoo Finance chart data.
+// This is the most reliable source for momentum since the quoteSummary
+// fiftyTwoWeekChange field is inconsistently named across versions.
+async function fetchMomentumFromChart(
+  yahooTicker: string
+): Promise<number | null> {
+  try {
+    const oneYearAgo = new Date();
+    oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
+
+    const chart = await yahooFinance.chart(yahooTicker, {
+      period1: oneYearAgo.toISOString().split('T')[0],
+      interval: '1mo',
+    });
+
+    if (!chart?.quotes || chart.quotes.length < 2) return null;
+
+    const firstClose = safeNum(chart.quotes[0]?.close);
+    const lastClose  = safeNum(chart.quotes[chart.quotes.length - 1]?.close);
+
+    if (firstClose === null || lastClose === null || firstClose === 0) return null;
+    return ((lastClose - firstClose) / firstClose) * 100;
+  } catch {
+    return null;
+  }
+}
+
+// ── Fetch fundamentals time series for a ticker ──────────────────────────────
+async function fetchFundamentals(
+  yahooTicker: string
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any[]> {
+  try {
+    const twoYearsAgo = new Date();
+    twoYearsAgo.setFullYear(twoYearsAgo.getFullYear() - 3);
+
+    const result = await yahooFinance.fundamentalsTimeSeries(yahooTicker, {
+      type: 'annual',
+      period1: twoYearsAgo.toISOString().split('T')[0],
+      period2: new Date().toISOString().split('T')[0],
+      module: 'all',
+    });
+
+    return Array.isArray(result) ? result : [];
+  } catch {
+    return [];
+  }
 }
 
 function buildCompany(
@@ -64,41 +114,22 @@ function buildCompany(
   financial: Record<string, any>,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   summary: Record<string, any>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  balanceSheet: Record<string, any> | null,
+  momentum: number | null,
+  investment: number | null,
 ) {
   // ── Size ─────────────────────────────────────────────────────────────────
-  // Market cap in USD billions.  Prefer summaryDetail (more reliable),
-  // fall back to defaultKeyStatistics.
   const rawCap = safeNum(summary?.marketCap) ?? safeNum(stats?.marketCap);
   const size = rawCap !== null ? rawCap / 1e9 : null;
 
   // ── Value / Growth ────────────────────────────────────────────────────────
-  // Book-to-Market ratio = 1 / (Price-to-Book).
-  // Higher B/M  → cheaper asset base → "Value"
-  // Lower  B/M  → growth premium baked in → "Growth"
   const pb = safeNum(stats?.priceToBook);
   const valueGrowth = pb !== null && pb > 0 ? 1 / pb : null;
 
-  // ── Momentum ──────────────────────────────────────────────────────────────
-  // 52-week total price return (decimal → percent).
-  const w52 = safeNum(stats?.fiftyTwoWeekChange);
-  const momentum = w52 !== null ? w52 * 100 : null;
-
   // ── Profitability ─────────────────────────────────────────────────────────
-  // Return on Equity (decimal → percent).
   const roe = safeNum(financial?.returnOnEquity);
   const profitability = roe !== null ? roe * 100 : null;
 
-  // ── Investment (Asset Growth Rate) ─────────────────────────────────────────
-  // Real Fama-French Investment factor: YoY growth in total assets from the
-  // balance sheet.  Previously this used earningsGrowth as a proxy (wrong).
-  const investment = assetGrowthRate(balanceSheet);
-
   // ── Volatility (Parkinson Range Estimator) ────────────────────────────────
-  // True annualised volatility estimated from 52-week price range using the
-  // Parkinson (1980) log-range formula.  Previously this was beta × 20 which
-  // conflates systematic (market) risk with total price variance.
   const high52 = safeNum(summary?.fiftyTwoWeekHigh) ?? safeNum(stats?.fiftyTwoWeekHigh);
   const low52  = safeNum(summary?.fiftyTwoWeekLow)  ?? safeNum(stats?.fiftyTwoWeekLow);
   const volatility = parkinsonVol(high52, low52);
@@ -130,40 +161,56 @@ export async function GET(request: NextRequest) {
   const tickers = TICKER_MAP[market];
   const staticPool = COMPANIES.filter((c) => c.country === market);
 
-  // Fetch all tickers in parallel; capture failures individually.
-  // We now include 'balanceSheetHistory' to compute the real Investment factor.
+  // ── Parallel fetch: quoteSummary + chart (momentum) + fundamentals (investment)
   const settled = await Promise.allSettled(
-    tickers.map((t) =>
-      yahooFinance.quoteSummary(t.yahooTicker, {
-        modules: ['defaultKeyStatistics', 'financialData', 'summaryDetail', 'balanceSheetHistory'],
-      })
-    )
+    tickers.map(async (t) => {
+      // Fire all three API calls in parallel for each ticker
+      const [quoteSummaryResult, momentumResult, fundamentalsResult] = await Promise.allSettled([
+        yahooFinance.quoteSummary(t.yahooTicker, {
+          modules: ['defaultKeyStatistics', 'financialData', 'summaryDetail'],
+        }),
+        fetchMomentumFromChart(t.yahooTicker),
+        fetchFundamentals(t.yahooTicker),
+      ]);
+
+      return {
+        quoteSummary: quoteSummaryResult.status === 'fulfilled' ? quoteSummaryResult.value : null,
+        momentum: momentumResult.status === 'fulfilled' ? momentumResult.value : null,
+        fundamentals: fundamentalsResult.status === 'fulfilled' ? fundamentalsResult.value : null,
+      };
+    })
   );
 
   let anyLive = false;
-  // Track how many tickers fell back to static data for transparency
   const fallbackTickers: string[] = [];
 
   const companies = tickers.map((t, i) => {
     const result = settled[i];
     const staticFallback = staticPool.find((c) => c.ticker === t.appTicker);
 
-    if (result.status === 'fulfilled') {
+    if (result.status === 'fulfilled' && result.value.quoteSummary) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const r = result.value as any;
+      const r = result.value.quoteSummary as any;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const stats       = (r.defaultKeyStatistics  ?? {}) as Record<string, any>;
+      const stats     = (r.defaultKeyStatistics ?? {}) as Record<string, any>;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const financial   = (r.financialData         ?? {}) as Record<string, any>;
+      const financial = (r.financialData        ?? {}) as Record<string, any>;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const summary     = (r.summaryDetail         ?? {}) as Record<string, any>;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const balSheet    = (r.balanceSheetHistory   ?? null) as Record<string, any> | null;
+      const summary   = (r.summaryDetail        ?? {}) as Record<string, any>;
 
-      const live = buildCompany(t.appTicker, t.name, market, stats, financial, summary, balSheet);
+      // ── Momentum: prefer chart-computed 12m return, fallback to quoteSummary 52WeekChange
+      const chartMomentum = result.value.momentum;
+      // yahoo-finance2 returns the field as '52WeekChange' (not camelCased)
+      const qsMomentum = safeNum(stats?.['52WeekChange']);
+      const momentum = chartMomentum ?? (qsMomentum !== null ? qsMomentum * 100 : null);
 
-      // Fill any null metric with the static sample as a named fallback.
-      // Static values used as fallback are flagged in the metricSources map.
+      // ── Investment: real YoY total asset growth from fundamentalsTimeSeries
+      const fundamentals = result.value.fundamentals;
+      const investment = assetGrowthFromTimeSeries(fundamentals ?? []);
+
+      const live = buildCompany(t.appTicker, t.name, market, stats, financial, summary, momentum, investment);
+
+      // Fill any still-null metric with static sample as named fallback
       const sm = staticFallback?.metrics;
       const metricSources: Record<string, 'live' | 'static'> = {};
 
@@ -176,7 +223,6 @@ export async function GET(request: NextRequest) {
         volatility:    live.metrics.volatility    ?? sm?.volatility    ?? 0,
       };
 
-      // Record source for each metric
       (Object.keys(resolvedMetrics) as (keyof typeof resolvedMetrics)[]).forEach((key) => {
         metricSources[key] = live.metrics[key] !== null ? 'live' : 'static';
       });
@@ -185,7 +231,7 @@ export async function GET(request: NextRequest) {
       return { ...live, metrics: resolvedMetrics, metricSources };
     }
 
-    // Full per-ticker fallback to static sample data
+    // Full per-ticker fallback
     console.warn(`[market-data] Failed for ${t.yahooTicker}:`, (result as PromiseRejectedResult).reason?.message);
     fallbackTickers.push(t.appTicker);
 
@@ -202,7 +248,6 @@ export async function GET(request: NextRequest) {
         investment:    sm?.investment    ?? 0,
         volatility:    sm?.volatility    ?? 0,
       },
-      // All metrics are static for this ticker
       metricSources: {
         size: 'static', valueGrowth: 'static', momentum: 'static',
         profitability: 'static', investment: 'static', volatility: 'static',
@@ -210,7 +255,6 @@ export async function GET(request: NextRequest) {
     };
   });
 
-  // Cache successful responses
   if (anyLive) {
     cache[market] = { data: companies, timestamp: Date.now() };
   }
@@ -218,7 +262,6 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({
     companies,
     isLive: anyLive,
-    // Expose fallback count so the UI can warn users transparently
     staticFallbackCount: fallbackTickers.length,
     staticFallbackTickers: fallbackTickers,
   });
