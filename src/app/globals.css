@@ -1,0 +1,98 @@
+@import "tailwindcss";
+
+:root {
+  --background: #0B1320;
+  --foreground: #E6EDF3;
+  --panel-bg: #0C1625;
+  --panel-border: #1B293E;
+  --text-muted: #8B9BB4;
+  --text-bright: #F0F5FA;
+  
+  /* Accent classes (subtle dark high-contrast low-opacity tones) */
+  --tint-high-bg: rgba(20, 184, 166, 0.12);
+  --tint-high-text: #2dd4bf;
+  --tint-high-border: rgba(20, 184, 166, 0.25);
+  
+  --tint-mid-bg: rgba(245, 158, 11, 0.08);
+  --tint-mid-text: #fbbf24;
+  --tint-mid-border: rgba(245, 158, 11, 0.18);
+  
+  --tint-low-bg: rgba(239, 68, 68, 0.12);
+  --tint-low-text: #f87171;
+  --tint-low-border: rgba(239, 68, 68, 0.25);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-panel-bg: var(--panel-bg);
+  --color-panel-border: var(--panel-border);
+  --color-text-muted: var(--text-muted);
+  --color-text-bright: var(--text-bright);
+  
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Reset default styles and ensure deep navy theme is global */
+html, body {
+  background-color: #0B1320 !important;
+  color: #E6EDF3;
+  min-height: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+/* Premium Scrollbar styling matching dark theme */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0B1320;
+  border-left: 1px solid #1B293E;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1F2E47;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2D4163;
+}
+
+/* Custom transitions and styling for sliders */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #1B293E;
+  height: 4px;
+  border-radius: 2px;
+  outline: none;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #38BDF8;
+  cursor: pointer;
+  transition: transform 0.1s ease, background-color 0.1s ease;
+}
+
+input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.2);
+  background: #7DD3FC;
+}
+
+/* Custom CSS helper for table transitions */
+.table-row-hover:hover td {
+  background-color: #121F33 !important;
+  transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
