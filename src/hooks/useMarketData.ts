@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Company, Market, COMPANIES } from '@/data/companies';
 
 export interface MarketDataState {
@@ -12,110 +12,102 @@ export interface MarketDataState {
   staticFallbackCount: number;
   // Which specific tickers fell back
   staticFallbackTickers: string[];
+  // Latest Yahoo quote time in the live data (ISO 8601); null for sample data
+  asOf: string | null;
+  // When the server retrieved the data from Yahoo Finance (ISO 8601)
+  retrievedAt: string | null;
 }
 
-// Client-side cache so switching markets back doesn't re-fetch within the session
-const clientCache: Partial<Record<Market, {
+interface MarketDataPayload {
   companies: Company[];
   isLive: boolean;
   staticFallbackCount: number;
   staticFallbackTickers: string[];
-  ts: number;
-}>> = {};
-const CLIENT_CACHE_TTL = 5 * 60 * 1000;
+  asOf: string | null;
+  retrievedAt: string | null;
+}
+
+interface MarketDataResult {
+  market: Market;
+  payload: MarketDataPayload;
+  error: string | null;
+}
+
+// Refresh interval while the page stays open; matches the server cache TTL.
+const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+
+// Client-side cache so switching markets back doesn't re-fetch within the session
+const clientCache: Partial<Record<Market, { payload: MarketDataPayload; ts: number }>> = {};
+
+const staticPayload = (market: Market): MarketDataPayload => ({
+  companies: COMPANIES.filter((c) => c.country === market),
+  isLive: false,
+  staticFallbackCount: 0,
+  staticFallbackTickers: [],
+  asOf: null,
+  retrievedAt: null,
+});
+
+async function loadMarketData(market: Market, signal: AbortSignal): Promise<MarketDataPayload> {
+  const cached = clientCache[market];
+  if (cached && Date.now() - cached.ts < REFRESH_INTERVAL_MS) return cached.payload;
+
+  const res = await fetch(`/api/market-data?market=${market}`, { signal, cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data: Partial<MarketDataPayload> & Pick<MarketDataPayload, 'companies' | 'isLive'> = await res.json();
+
+  const payload: MarketDataPayload = {
+    companies: data.companies,
+    isLive: data.isLive,
+    staticFallbackCount: data.staticFallbackCount ?? 0,
+    staticFallbackTickers: data.staticFallbackTickers ?? [],
+    asOf: data.asOf ?? null,
+    retrievedAt: data.retrievedAt ?? null,
+  };
+  clientCache[market] = { payload, ts: Date.now() };
+  return payload;
+}
 
 export function useMarketData(market: Market): MarketDataState {
-  const [state, setState] = useState<MarketDataState>(() => ({
-    companies: COMPANIES.filter((c) => c.country === market),
-    isLoading: true,
-    isLive: false,
-    error: null,
-    staticFallbackCount: 0,
-    staticFallbackTickers: [],
-  }));
+  // The latest result is keyed by market, so switching markets shows that
+  // market's static sample data immediately instead of the previous market's.
+  const [result, setResult] = useState<MarketDataResult | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const fallback = useMemo(() => staticPayload(market), [market]);
 
-  // Track latest market so stale responses don't clobber state
-  const latestMarket = useRef(market);
+  // Re-fetch periodically so a page left open keeps showing current data.
+  useEffect(() => {
+    const id = setInterval(() => setRefreshTick((tick) => tick + 1), REFRESH_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, []);
 
   useEffect(() => {
-    latestMarket.current = market;
-
-    // Immediately show static data so the table is never empty while fetching
-    setState({
-      companies: COMPANIES.filter((c) => c.country === market),
-      isLoading: true,
-      isLive: false,
-      error: null,
-      staticFallbackCount: 0,
-      staticFallbackTickers: [],
-    });
-
-    // Return cached if fresh
-    const cached = clientCache[market];
-    if (cached && Date.now() - cached.ts < CLIENT_CACHE_TTL) {
-      setState({
-        companies: cached.companies,
-        isLoading: false,
-        isLive: cached.isLive,
-        error: null,
-        staticFallbackCount: cached.staticFallbackCount,
-        staticFallbackTickers: cached.staticFallbackTickers,
-      });
-      return;
-    }
-
     const controller = new AbortController();
 
-    fetch(`/api/market-data?market=${market}`, { signal: controller.signal })
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then((data: {
-        companies: Company[];
-        isLive: boolean;
-        staticFallbackCount?: number;
-        staticFallbackTickers?: string[];
-      }) => {
-        if (latestMarket.current !== market) return; // stale response
-
-        const fallbackCount   = data.staticFallbackCount   ?? 0;
-        const fallbackTickers = data.staticFallbackTickers ?? [];
-
-        clientCache[market] = {
-          companies: data.companies,
-          isLive: data.isLive,
-          staticFallbackCount: fallbackCount,
-          staticFallbackTickers: fallbackTickers,
-          ts: Date.now(),
-        };
-
-        setState({
-          companies: data.companies,
-          isLoading: false,
-          isLive: data.isLive,
-          error: null,
-          staticFallbackCount: fallbackCount,
-          staticFallbackTickers: fallbackTickers,
-        });
-      })
-      .catch((err) => {
+    loadMarketData(market, controller.signal)
+      .then((payload) => setResult({ market, payload, error: null }))
+      .catch((err: Error) => {
         if (err.name === 'AbortError') return;
-        if (latestMarket.current !== market) return;
-
         console.warn('[useMarketData] Falling back to static data:', err.message);
-        setState((prev) => ({
-          ...prev,
-          isLoading: false,
-          isLive: false,
-          error: 'Could not reach Yahoo Finance — showing static sample data.',
-          staticFallbackCount: 0,
-          staticFallbackTickers: [],
-        }));
+        setResult((prev) =>
+          // A failed background refresh keeps the last live data for this market.
+          prev?.market === market && prev.payload.isLive
+            ? prev
+            : {
+                market,
+                payload: staticPayload(market),
+                error: 'Could not reach Yahoo Finance — showing static sample data.',
+              },
+        );
       });
 
     return () => controller.abort();
-  }, [market]);
+  }, [market, refreshTick]);
 
-  return state;
+  if (result?.market === market) {
+    return { ...result.payload, error: result.error, isLoading: false };
+  }
+
+  // Show static data immediately so the table is never empty while fetching
+  return { ...fallback, error: null, isLoading: true };
 }

@@ -5,9 +5,20 @@ import { TICKER_MAP } from '@/data/tickers';
 import { COMPANIES, Market } from '@/data/companies';
 
 // ── In-memory cache ──────────────────────────────────────────────────────────
-interface CacheEntry {
+interface MarketDataPayload {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  data: any[];
+  companies: any[];
+  isLive: boolean;
+  staticFallbackCount: number;
+  staticFallbackTickers: string[];
+  // Most recent Yahoo regularMarketTime among the live quotes (ISO 8601), or
+  // null when no live quote carried one. Derived from the data, never the clock.
+  asOf: string | null;
+  // When this server fetched the payload from Yahoo Finance (ISO 8601).
+  retrievedAt: string;
+}
+interface CacheEntry {
+  payload: MarketDataPayload;
   timestamp: number;
 }
 const cache: Partial<Record<Market, CacheEntry>> = {};
@@ -155,7 +166,7 @@ export async function GET(request: NextRequest) {
   // Return cached data if still fresh
   const cached = cache[market];
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-    return NextResponse.json({ companies: cached.data, isLive: true, fromCache: true });
+    return NextResponse.json({ ...cached.payload, fromCache: true });
   }
 
   const tickers = TICKER_MAP[market];
@@ -167,7 +178,7 @@ export async function GET(request: NextRequest) {
       // Fire all three API calls in parallel for each ticker
       const [quoteSummaryResult, momentumResult, fundamentalsResult] = await Promise.allSettled([
         yahooFinance.quoteSummary(t.yahooTicker, {
-          modules: ['defaultKeyStatistics', 'financialData', 'summaryDetail'],
+          modules: ['defaultKeyStatistics', 'financialData', 'summaryDetail', 'price'],
         }),
         fetchMomentumFromChart(t.yahooTicker),
         fetchFundamentals(t.yahooTicker),
@@ -177,11 +188,15 @@ export async function GET(request: NextRequest) {
         quoteSummary: quoteSummaryResult.status === 'fulfilled' ? quoteSummaryResult.value : null,
         momentum: momentumResult.status === 'fulfilled' ? momentumResult.value : null,
         fundamentals: fundamentalsResult.status === 'fulfilled' ? fundamentalsResult.value : null,
+        quoteSummaryError: quoteSummaryResult.status === 'rejected'
+          ? String(quoteSummaryResult.reason?.message ?? quoteSummaryResult.reason)
+          : null,
       };
     })
   );
 
   let anyLive = false;
+  let latestMarketTime: number | null = null;
   const fallbackTickers: string[] = [];
 
   const companies = tickers.map((t, i) => {
@@ -197,6 +212,12 @@ export async function GET(request: NextRequest) {
       const financial = (r.financialData        ?? {}) as Record<string, any>;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const summary   = (r.summaryDetail        ?? {}) as Record<string, any>;
+
+      // ── As-of: latest regular-market quote time reported by Yahoo
+      const marketTime = r.price?.regularMarketTime ? new Date(r.price.regularMarketTime).getTime() : NaN;
+      if (Number.isFinite(marketTime) && (latestMarketTime === null || marketTime > latestMarketTime)) {
+        latestMarketTime = marketTime;
+      }
 
       // ── Momentum: prefer chart-computed 12m return, fallback to quoteSummary 52WeekChange
       const chartMomentum = result.value.momentum;
@@ -232,7 +253,10 @@ export async function GET(request: NextRequest) {
     }
 
     // Full per-ticker fallback
-    console.warn(`[market-data] Failed for ${t.yahooTicker}:`, (result as PromiseRejectedResult).reason?.message);
+    const reason = result.status === 'fulfilled'
+      ? result.value.quoteSummaryError ?? 'no quoteSummary data'
+      : String(result.reason?.message ?? result.reason);
+    console.warn(`[market-data] Failed for ${t.yahooTicker}: ${reason}`);
     fallbackTickers.push(t.appTicker);
 
     const sm = staticFallback?.metrics;
@@ -255,14 +279,18 @@ export async function GET(request: NextRequest) {
     };
   });
 
-  if (anyLive) {
-    cache[market] = { data: companies, timestamp: Date.now() };
-  }
-
-  return NextResponse.json({
+  const payload: MarketDataPayload = {
     companies,
     isLive: anyLive,
     staticFallbackCount: fallbackTickers.length,
     staticFallbackTickers: fallbackTickers,
-  });
+    asOf: latestMarketTime !== null ? new Date(latestMarketTime).toISOString() : null,
+    retrievedAt: new Date().toISOString(),
+  };
+
+  if (anyLive) {
+    cache[market] = { payload, timestamp: Date.now() };
+  }
+
+  return NextResponse.json(payload);
 }
