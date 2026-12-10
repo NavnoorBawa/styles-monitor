@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { ShieldCheck, BarChart3, Cpu, AlertTriangle } from 'lucide-react';
+import { ShieldCheck, BarChart3, Cpu, AlertTriangle, Clock } from 'lucide-react';
 import ControlBar from '@/components/ControlBar';
 import AdvancedPanel from '@/components/AdvancedPanel';
 import StyleTable from '@/components/StyleTable';
@@ -9,6 +9,14 @@ import Methodology from '@/components/Methodology';
 import { useStyleEngine, SortColumn, SortDirection, Thresholds } from '@/hooks/useStyleEngine';
 import { useMarketData } from '@/hooks/useMarketData';
 import { Market } from '@/data/companies';
+
+// Formats an ISO timestamp from the data in the viewer's locale and time zone.
+function formatTimestamp(iso: string | null): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZoneName: 'short' });
+}
 
 export default function Home() {
   // 1. Core State Management
@@ -23,7 +31,9 @@ export default function Home() {
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
 
   // 2. Live Market Data Hook — fetches Yahoo Finance, falls back to static data
-  const { companies: liveCompanies, isLoading, isLive, error, staticFallbackCount, staticFallbackTickers } = useMarketData(selectedCountry);
+  const { companies: liveCompanies, isLoading, isLive, error, staticFallbackCount, staticFallbackTickers, asOf, retrievedAt } = useMarketData(selectedCountry);
+  const asOfLabel = formatTimestamp(asOf);
+  const retrievedLabel = formatTimestamp(retrievedAt);
 
   // 3. Quant Factor Engine Hook (now driven by live or static data)
   const processedCompanies = useStyleEngine({
@@ -95,6 +105,17 @@ export default function Home() {
                 <span className="block text-[9px] text-text-muted uppercase tracking-wider font-semibold">Data Feed</span>
                 <span className={`font-mono text-xs font-bold ${isLive ? 'text-emerald-400' : 'text-slate-400'}`}>
                   {isLoading ? 'FETCHING…' : isLive ? 'LIVE (YF)' : 'SAMPLE DATA'}
+                </span>
+              </div>
+            </div>
+            <div className="hidden sm:block w-[1px] h-8 bg-panel-border/60 md:hidden lg:block" />
+            {/* As-of date taken from the latest quote time in the fetched data */}
+            <div className="flex items-center gap-2" title={retrievedLabel ? `Retrieved ${retrievedLabel}` : undefined}>
+              <Clock className="w-5 h-5 text-sky-400" />
+              <div className="leading-none">
+                <span className="block text-[9px] text-text-muted uppercase tracking-wider font-semibold">Quotes As Of</span>
+                <span className="font-mono text-xs font-bold text-text-bright">
+                  {isLoading ? '—' : isLive && asOfLabel ? asOfLabel : 'Static sample'}
                 </span>
               </div>
             </div>
